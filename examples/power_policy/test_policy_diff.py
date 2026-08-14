@@ -6,6 +6,7 @@ Run from the repository root with:
 """
 
 from datetime import datetime, timedelta, timezone
+from itertools import permutations
 
 import pytest
 from policy_diff import (
@@ -125,6 +126,41 @@ def test_successive_revisions_each_pair_with_their_nearest_successor():
         (ChangeKind.amended, v1, v2),
         (ChangeKind.amended, v2, v3),
     ]
+
+
+def test_successor_is_matched_to_the_clause_it_actually_replaced():
+    """The graph returns facts in arbitrary order, so pairing must not be first-come.
+
+    Both retired clauses describe the same rule, but only the second one ends exactly
+    when the replacement takes effect -- that is the pair a reader would draw.
+    """
+    retired_earlier = make_fact(
+        fact='免考核带宽 ±2%', valid_at=T0, invalid_at=T1 + timedelta(days=31)
+    )
+    retired_at_handover = make_fact(fact='免考核带宽 ±3%', valid_at=T0, invalid_at=T2)
+    replacement = make_fact(fact='免考核带宽 ±5%', valid_at=T2)
+
+    diff = diff_policy_facts(
+        [retired_earlier, retired_at_handover, replacement], since=T0, until=T3
+    )
+
+    amendments = [c for c in diff.changes if c.kind == ChangeKind.amended]
+    assert [(c.before, c.after) for c in amendments] == [(retired_at_handover, replacement)]
+
+
+def test_report_does_not_depend_on_the_order_facts_come_back_from_the_graph():
+    midpoint = T1 + timedelta(days=31)
+    facts = [
+        make_fact(fact='免考核带宽 ±2%', valid_at=T0, invalid_at=midpoint),
+        make_fact(fact='免考核带宽 ±3%', valid_at=midpoint, invalid_at=T2),
+        make_fact(fact='免考核带宽 ±5%', valid_at=T2),
+        make_fact(fact='结算周期调整为月结', name='SETTLEMENT_RULE', valid_at=T2),
+    ]
+
+    baseline = diff_policy_facts(facts, since=T0, until=T3)
+
+    for permutation in permutations(facts):
+        assert diff_policy_facts(list(permutation), since=T0, until=T3) == baseline
 
 
 def test_fact_introduced_and_withdrawn_inside_window_is_counted_once():

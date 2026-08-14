@@ -15,7 +15,7 @@ agent tool.
 """
 
 from collections.abc import Iterable
-from datetime import datetime
+from datetime import datetime, timedelta
 from enum import Enum
 
 from pydantic import BaseModel, Field
@@ -176,21 +176,29 @@ def _pair_amendments(
 ) -> tuple[list[tuple[EntityEdge, EntityEdge]], list[EntityEdge], list[EntityEdge]]:
     """Match each retired fact with the fact that replaced it.
 
-    Graphiti's contradiction resolution sets ``old.invalid_at = new.valid_at``, so a
-    successor is the same rule (same endpoints, same relation type) that becomes valid
-    no earlier than its predecessor was retired.
+    Graphiti's contradiction resolution sets ``old.invalid_at = new.valid_at``, so the
+    successor of a clause is the same rule (same endpoints, same relation type) that
+    becomes valid no earlier than its predecessor was retired.
+
+    Pairs are taken in order of the gap between the two dates rather than in the order
+    the facts arrive, because the graph returns them in an arbitrary order and a
+    first-come match would hand the replacement to whichever stale clause happened to be
+    read first.
     """
+    candidates = sorted(_candidate_pairs(retired, activated), key=_pairing_preference)
+
     amendments: list[tuple[EntityEdge, EntityEdge]] = []
     claimed: set[str] = set()
-
-    for old in retired:
-        successor = _closest_successor(old, activated, claimed)
-        if successor is None:
+    paired_old: set[str] = set()
+    for _, old, new in candidates:
+        if old.uuid in paired_old or new.uuid in claimed:
             continue
-        claimed.add(successor.uuid)
-        amendments.append((old, successor))
+        paired_old.add(old.uuid)
+        claimed.add(new.uuid)
+        amendments.append((old, new))
 
-    paired_old = {old.uuid for old, _ in amendments}
+    amendments.sort(key=lambda pair: (ensure_utc(pair[0].invalid_at), pair[0].uuid))
+
     retired_uuids = {fact.uuid for fact in retired}
     unpaired_old = [fact for fact in retired if fact.uuid not in paired_old]
     # A fact that both starts and ends inside the window is no longer in force, so it is
@@ -202,27 +210,31 @@ def _pair_amendments(
     return amendments, unpaired_old, unpaired_new
 
 
-def _closest_successor(
-    old: EntityEdge,
+def _candidate_pairs(
+    retired: list[EntityEdge],
     activated: list[EntityEdge],
-    claimed: set[str],
-) -> EntityEdge | None:
-    retired_at = ensure_utc(old.invalid_at)
-    if retired_at is None:
-        return None
+) -> list[tuple[timedelta, EntityEdge, EntityEdge]]:
+    """Every (retired, successor) pair that could plausibly be an amendment, with its gap."""
+    pairs: list[tuple[timedelta, EntityEdge, EntityEdge]] = []
+    for old in retired:
+        retired_at = ensure_utc(old.invalid_at)
+        if retired_at is None:
+            continue
+        for new in activated:
+            valid_from = ensure_utc(new.valid_at)
+            if new.uuid == old.uuid or valid_from is None:
+                continue
+            if _rule_key(new) != _rule_key(old) or valid_from < retired_at:
+                continue
+            pairs.append((valid_from - retired_at, old, new))
 
-    candidates = [
-        candidate
-        for candidate in activated
-        if candidate.uuid != old.uuid
-        and candidate.uuid not in claimed
-        and _rule_key(candidate) == _rule_key(old)
-        and (ensure_utc(candidate.valid_at) or retired_at) >= retired_at
-    ]
-    if not candidates:
-        return None
+    return pairs
 
-    return min(candidates, key=lambda candidate: ensure_utc(candidate.valid_at) or retired_at)
+
+def _pairing_preference(pair: tuple[timedelta, EntityEdge, EntityEdge]) -> tuple:
+    """Smallest gap wins; uuids only break ties so the result never depends on input order."""
+    gap, old, new = pair
+    return (gap, old.uuid, new.uuid)
 
 
 def _within(moment: datetime | None, start: datetime, end: datetime) -> bool:
