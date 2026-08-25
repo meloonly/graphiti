@@ -1,0 +1,3 @@
+# 仅本示例的额外依赖（graphiti-core 本身不解析 PDF）
+#   uv pip install -r examples/power_policy/requirements.txt
+pypdf>=6.0.0
