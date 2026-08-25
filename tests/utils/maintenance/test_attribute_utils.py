@@ -216,6 +216,79 @@ def test_invalid_env_warning_dedups_across_calls(monkeypatch, caplog):
     assert len(invalid_warnings) == 1
 
 
+# --- undeclared fields (schema echo from providers without constrained decoding) ---
+
+# What DeepSeek returns for a `Person` schema in json_object mode: the schema itself
+# rather than values for it. Pydantic ignores the unknown keys and `title` happens to be
+# a valid string, so a `Person(**response)` shape check passes and the nested
+# `properties` object reaches the driver, which rejects non-primitive property values.
+_SCHEMA_ECHO = {
+    'description': 'A named human being.',
+    'properties': {
+        'industry': {
+            'anyOf': [{'type': 'string'}, {'type': 'null'}],
+            'default': None,
+            'description': 'Industry sector',
+            'title': 'Industry',
+        }
+    },
+    'title': 'Person',
+    'type': 'object',
+}
+
+
+def test_undeclared_fields_are_discarded():
+    kept, dropped = cap_string_attributes(_SCHEMA_ECHO, _Person)
+    # 'properties', 'title' and 'type' are not fields on _Person and must vanish —
+    # 'properties' in particular is the nested object that breaks persistence.
+    # '_Person.description' is declared, and the echoed value for it is a plain string,
+    # so it survives; a schema key colliding with a real field name is indistinguishable
+    # from a genuine value at this layer.
+    assert kept == {'description': 'A named human being.'}
+    assert dropped == set()
+
+
+def test_undeclared_fields_do_not_shadow_declared_ones():
+    response = {'industry': 'SaaS', 'properties': {'nested': 'object'}, 'type': 'object'}
+    kept, dropped = cap_string_attributes(response, _Person)
+    assert kept == {'industry': 'SaaS'}
+    assert dropped == set()
+
+
+def test_undeclared_fields_logged_with_field_name(caplog):
+    with caplog.at_level(logging.INFO):
+        cap_string_attributes(
+            {'properties': {'nested': 'object'}},
+            _Person,
+            prompt_name='extract_nodes.extract_attributes',
+            entity_uuid='node-uuid',
+            group_id='tenant-x',
+        )
+    matching = [
+        rec for rec in caplog.records if 'attribute_undeclared_field_dropped' in rec.message
+    ]
+    assert len(matching) == 1
+    assert 'field=properties' in matching[0].message
+
+
+def test_undeclared_fields_not_restored_by_replace_mode():
+    """Undeclared keys must not come back via the cap-restore path."""
+    prior = {'properties': {'stale': 'value'}, 'industry': 'Software'}
+    merged, dropped = apply_capped_attributes(
+        {'properties': {'nested': 'object'}, 'industry': 'SaaS'},
+        _Person,
+        prior,
+        merge_mode='replace',
+    )
+    assert merged == {'industry': 'SaaS'}
+    assert dropped == set()
+
+
+def test_schema_echo_yields_no_attributes_in_overlay_mode():
+    merged, _ = apply_capped_attributes(_SCHEMA_ECHO, _Person, {}, merge_mode='overlay')
+    assert all(not isinstance(value, dict) for value in merged.values())
+
+
 # --- apply_capped_attributes (unified node/edge merge helper) -----------------
 
 

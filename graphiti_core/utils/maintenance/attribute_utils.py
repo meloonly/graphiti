@@ -161,10 +161,14 @@ def cap_string_attributes(
     the resolved default (``GRAPHITI_ATTRIBUTE_MAX_LENGTH`` env var if set, else
     ``default_max_length``). Non-string, non-string-list fields pass through untouched.
 
+    Keys absent from ``model.model_fields`` are discarded before any cap is applied, and
+    are not reported in ``dropped`` — they were never attributes, so the ``'replace'``
+    restore-from-prior path must not resurrect them.
+
     Returns ``(kept, dropped)``:
-      * ``kept`` — the response dict with over-cap fields removed (with one exception,
-        below).
-      * ``dropped`` — the set of field names that were dropped.
+      * ``kept`` — the response dict with undeclared and over-cap fields removed (with one
+        exception, below).
+      * ``dropped`` — the set of declared field names dropped for exceeding a cap.
 
     Required-field exception: if a Pydantic field is REQUIRED (no default and no
     ``Optional``) and the LLM emitted an over-cap value, the value is retained
@@ -180,6 +184,22 @@ def cap_string_attributes(
     kept: dict[str, Any] = {}
     dropped: set[str] = set()
     for field_name, value in response.items():
+        # Providers without constrained decoding (any OpenAI-compatible endpoint driven in
+        # json_object mode) sometimes echo the request schema back instead of filling it,
+        # yielding keys like "properties"/"type" whose values are nested objects. Pydantic
+        # ignores unknown keys, so the caller's shape check cannot catch this, and the
+        # nested objects only fail much later when the driver rejects a non-primitive
+        # property value. A key the model does not declare is never a valid attribute.
+        if field_name not in model.model_fields:
+            logger.info(
+                'attribute_undeclared_field_dropped prompt=%s group_id=%s entity_uuid=%s field=%s',
+                prompt_name,
+                group_id or '<unknown>',
+                entity_uuid or '<unknown>',
+                field_name,
+            )
+            continue
+
         max_len = _field_max_length(model, field_name) or effective_default
         exceeded, reason, observed_length, breached_cap = _check_value_against_cap(value, max_len)
         if not exceeded:
