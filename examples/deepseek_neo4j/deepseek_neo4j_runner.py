@@ -11,6 +11,7 @@ Required environment:
     EMBEDDING_DIM          Embedding width; must match the model's output
 
 Optional environment:
+    EMBEDDING_MAX_BATCH    Rows per embeddings request. Default: 25
     DEEPSEEK_MODEL         Default: deepseek-v4-flash
     DEEPSEEK_SMALL_MODEL   Default: same as DEEPSEEK_MODEL
     DEEPSEEK_THINKING      'disabled' (default) or 'enabled'
@@ -34,7 +35,9 @@ from pydantic import BaseModel, Field
 from graphiti_core import Graphiti
 from graphiti_core.cross_encoder.client import CrossEncoderClient
 from graphiti_core.driver.neo4j_driver import Neo4jDriver
+from graphiti_core.embedder.client import EmbedderClient
 from graphiti_core.embedder.openai import OpenAIEmbedder, OpenAIEmbedderConfig
+from graphiti_core.helpers import semaphore_gather
 from graphiti_core.llm_client.config import LLMConfig
 from graphiti_core.llm_client.openai_generic_client import OpenAIGenericClient
 from graphiti_core.nodes import EpisodeType
@@ -68,6 +71,32 @@ class DeepSeekChatClient:
         return await self._inner.chat.completions.create(extra_body=extra_body, **kwargs)
 
 
+class ChunkedEmbedder(EmbedderClient):
+    """Splits ``create_batch`` into request-sized chunks.
+
+    Graphiti embeds every entity name and every fact of an episode in a single
+    ``create_batch`` call, and an episode can yield dozens of each. Hosted
+    endpoints cap rows per request — DashScope's ``text-embedding-v2`` rejects
+    anything above 25 with ``batch size is invalid`` — so chunk here rather than
+    letting the cap surface as a mid-ingestion failure.
+    """
+
+    def __init__(self, inner: EmbedderClient, max_batch_size: int):
+        self._inner = inner
+        self._max_batch_size = max_batch_size
+
+    async def create(self, input_data):
+        return await self._inner.create(input_data)
+
+    async def create_batch(self, input_data_list: list[str]) -> list[list[float]]:
+        chunks = [
+            input_data_list[i : i + self._max_batch_size]
+            for i in range(0, len(input_data_list), self._max_batch_size)
+        ]
+        results = await semaphore_gather(*[self._inner.create_batch(chunk) for chunk in chunks])
+        return [embedding for chunk_result in results for embedding in chunk_result]
+
+
 class NoopReranker(CrossEncoderClient):
     """Preserves input order.
 
@@ -83,7 +112,12 @@ class NoopReranker(CrossEncoderClient):
 class Person(BaseModel):
     """A named human being."""
 
-    title: str | None = Field(None, description='Job title or role')
+    # Avoid attribute names that are also JSON Schema keywords ('title', 'type',
+    # 'description', 'properties', 'items', 'default'). In json_object mode DeepSeek
+    # tends to echo the request schema instead of filling it; undeclared echoed keys are
+    # discarded downstream, but one colliding with a real field name is indistinguishable
+    # from a genuine value and lands in the graph as, for example, title="Person".
+    job_title: str | None = Field(None, description='Job title or role')
 
 
 class Company(BaseModel):
@@ -166,13 +200,16 @@ def build_graphiti() -> Graphiti:
         structured_output_mode='json_object',
     )
 
-    embedder = OpenAIEmbedder(
-        config=OpenAIEmbedderConfig(
-            api_key=require_env('EMBEDDING_API_KEY'),
-            base_url=require_env('EMBEDDING_BASE_URL'),
-            embedding_model=require_env('EMBEDDING_MODEL'),
-            embedding_dim=int(require_env('EMBEDDING_DIM')),
-        )
+    embedder = ChunkedEmbedder(
+        OpenAIEmbedder(
+            config=OpenAIEmbedderConfig(
+                api_key=require_env('EMBEDDING_API_KEY'),
+                base_url=require_env('EMBEDDING_BASE_URL'),
+                embedding_model=require_env('EMBEDDING_MODEL'),
+                embedding_dim=int(require_env('EMBEDDING_DIM')),
+            )
+        ),
+        max_batch_size=int(os.environ.get('EMBEDDING_MAX_BATCH', '25')),
     )
 
     if os.environ.get('RERANKER', 'noop') == 'bge':
@@ -242,9 +279,6 @@ async def main() -> None:
         )
         for node in node_results.nodes:
             print(f'  {node.name}: {node.summary}')
-
-        print('\n=== token usage ===')
-        graphiti.token_tracker.print_summary(sort_by='prompt_name')
     finally:
         await graphiti.close()
 

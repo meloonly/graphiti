@@ -66,23 +66,33 @@ export DEEPSEEK_API_KEY=sk-...
 
 # Any OpenAI-compatible /embeddings endpoint. EMBEDDING_DIM must match the
 # model's output width — Graphiti pads its zero-vector fallback to this size.
-export EMBEDDING_API_KEY=...
-export EMBEDDING_BASE_URL=https://api.siliconflow.cn/v1
-export EMBEDDING_MODEL=BAAI/bge-m3
-export EMBEDDING_DIM=1024
+# The example below is Alibaba Cloud Model Studio (Bailian).
+export EMBEDDING_API_KEY=sk-...
+export EMBEDDING_BASE_URL=https://dashscope.aliyuncs.com/compatible-mode/v1
+export EMBEDDING_MODEL=text-embedding-v2
+export EMBEDDING_DIM=1536
 
 export NEO4J_URI=bolt://localhost:7687
 export NEO4J_USER=neo4j
 export NEO4J_PASSWORD=testpass
 ```
 
-Optional: `DEEPSEEK_MODEL` (default `deepseek-v4-flash`), `DEEPSEEK_SMALL_MODEL`,
+Confirm the model name and dimension against your provider's own documentation before
+running; both vary between providers and change over time. Note that Graphiti never sends
+a `dimensions` parameter — it truncates whatever the endpoint returns down to
+`EMBEDDING_DIM` — so the cleanest setup is one where the model's native width already
+equals `EMBEDDING_DIM`.
+
+`EMBEDDING_MAX_BATCH` (default 25) caps rows per embeddings request. Graphiti embeds every
+entity and every fact of an episode in one call, and an episode can produce dozens, so a
+provider row cap would otherwise surface as a mid-ingestion failure. Bailian's
+`text-embedding-v2` allows 25 rows and `text-embedding-v4` only 10; lower this to match
+whichever model you use.
+
+Also optional: `DEEPSEEK_MODEL` (default `deepseek-v4-flash`), `DEEPSEEK_SMALL_MODEL`,
 `DEEPSEEK_THINKING`, `GROUP_ID`, and `RERANKER=bge` to enable the local
 `BAAI/bge-reranker-v2-m3` cross encoder (needs `uv sync --extra sentence-transformers`
 and downloads roughly 2 GB on first use).
-
-Confirm the model name and dimension against your embedding provider's own documentation
-before running; both vary between providers and change over time.
 
 ## Run
 
@@ -91,16 +101,39 @@ GRAPHITI_TELEMETRY_ENABLED=false uv run python examples/deepseek_neo4j/deepseek_
 ```
 
 The runner ingests three Chinese episodes describing a hire, a product launch, and a
-promotion plus a funding round. It prints the entities and facts extracted from each episode,
-then runs an edge search and a node search, and finishes with a token-usage breakdown grouped
-by prompt name — useful for seeing which extraction stage dominates cost.
-
-Because the third episode supersedes the first, the graph should end up holding both
-`WORKS_AT` facts, with the earlier one carrying `invalid_at` and `expired_at`. Inspect it
-directly with:
+promotion plus a funding round, prints the entities and facts extracted from each, then runs
+an edge search and a node search. Inspect the resulting graph directly with:
 
 ```bash
 cypher-shell -a bolt://localhost:7687 -u neo4j -p testpass \
   "MATCH (n:Entity)-[e:RELATES_TO]->(m:Entity)
    RETURN n.name, e.name, m.name, e.valid_at, e.invalid_at;"
 ```
+
+## Two behaviours worth knowing about
+
+**Schema echo.** In `json_object` mode nothing forces the model to follow the schema, and
+DeepSeek frequently returns the schema itself — `{"properties": {...}, "title": "Person",
+"type": "object"}` — instead of values for it. `cap_string_attributes` discards keys the
+model does not declare, so this normally yields empty attributes rather than a failure. The
+residual risk is an attribute whose name collides with a JSON Schema keyword: it is
+indistinguishable from a real value and will be stored. Name attributes accordingly, as
+`Person.job_title` here does.
+
+**Dated facts do not trigger invalidation.** The promotion in episode three does not expire
+the hire from episode one. That is not a DeepSeek defect — `dedupe_edges.resolve_edge`
+teaches by example that two dated events on different days are neither duplicates nor
+contradictions, and both facts here carry explicit dates. Rephrased as states
+(`张伟在云启科技担任后端工程师` → `张伟在云启科技担任研发总监`) the same model flags the
+contradiction reliably. Measured across four variants, the deciding factor was event-vs-state
+phrasing, identically in Chinese and English, and unaffected by thinking mode:
+
+| | 事件型（带日期） | 状态型（无日期） |
+| --- | --- | --- |
+| 中文 | 未检测到 | 检测到矛盾 |
+| 英文 | 未检测到 | 检测到矛盾 |
+
+Worth keeping in mind when designing prompts or corpora that rely on temporal invalidation.
+
+**Token usage is not tracked.** `OpenAIGenericClient` does not populate `token_tracker`;
+only the dedicated `OpenAIClient` path does. Read consumption from the provider console.
